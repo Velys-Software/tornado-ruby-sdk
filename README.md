@@ -33,7 +33,7 @@ require "tornadoapi"
 
 client = TornadoAPI::Client.new(api_key: ENV.fetch("TORNADO_API_KEY"))
 
-created = client.create_job("https://www.youtube.com/watch?v=dQw4w9WgXcQ", max_resolution: "1080")
+created = client.create_job("https://www.youtube.com/watch?v=VIDEO_ID", max_resolution: "1080")
 job = client.wait_for_job(created.job_id, timeout: 600)
 
 puts job.completed? ? job.s3_url : "#{job.status}: #{job.error}"
@@ -75,7 +75,7 @@ Defaults: `timeout: 600` seconds, `interval: 3` seconds. `wait_for_batch(batch_i
 
 ```ruby
 client.create_job(
-  "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+  "https://www.youtube.com/watch?v=VIDEO_ID",
   format: "mp4",
   max_resolution: "720",
   clip_start: "00:01:30",
@@ -125,9 +125,9 @@ Up to 100 jobs in one request, with shared options:
 
 ```ruby
 result = client.create_bulk_jobs(
-  ["https://www.youtube.com/watch?v=9bZkp7q19f0",
-   { url: "https://www.youtube.com/watch?v=kJQP7kiw5Fk", filename: "despacito" }],
-  folder: "music-videos", format: "mp4", max_resolution: "1080"
+  ["https://www.youtube.com/watch?v=VIDEO_ID_2",
+   { url: "https://www.youtube.com/watch?v=VIDEO_ID_3", filename: "second" }],
+  folder: "webinars", format: "mp4", max_resolution: "1080"
 )
 result.job_ids.each { |id| puts client.job(id).status }
 ```
@@ -144,8 +144,8 @@ client.cancel_job(job_id)                    # status "cancelled" or "cancelling
 client.retry_job(job_id)                     # new job from a Failed, Warning or Cancelled one
 client.delete_job_file(job_id)               # pass storage: for inline-storage jobs
 client.batch(batch_id)
-client.metadata("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
-client.is_short("https://www.youtube.com/shorts/SXHMnicI6Pg")
+client.metadata("https://www.youtube.com/watch?v=VIDEO_ID")
+client.is_short("https://www.youtube.com/shorts/SHORT_ID")
 client.spotify_show_has_video("11VjrLJfoiNvgjjqov4RWh")
 client.usage
 ```
@@ -241,6 +241,10 @@ rake test
 ```
 
 The tests run against a local HTTP server; they never call the real API.
+
+## Content and rights
+
+Only submit content you own, have licensed, or are otherwise authorized to use. A public URL does not grant the right to copy or reuse its content. Use of the API is subject to the [Terms of Service](https://tornadoapi.io/terms) and the [Acceptable Use Policy](https://tornadoapi.io/acceptable-use). Rights holders can report content at [tornadoapi.io/notice-and-takedown](https://tornadoapi.io/notice-and-takedown).
 
 ## License
 

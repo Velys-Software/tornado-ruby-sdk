@@ -47,8 +47,9 @@ module TornadoAPI
 
   # The API answered with a 4xx or 5xx status.
   #
-  # The API usually returns `{"error": "..."}` and sometimes a `message` and
-  # extra fields. Some rejections have an empty or plain-text body, which is
+  # The API returns `{"error": code, "message": sentence}` plus extra fields
+  # (`field`, `reason`, `retry_after`...); `error` is a stable code to branch on.
+  # A proxy in front of it may answer with an empty or plain-text body, which is
   # kept as a String in {#body}.
   class APIError < Error
     # @return [Integer] HTTP status code

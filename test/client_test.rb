@@ -18,7 +18,7 @@ class ClientTest < TornadoTest
     assert_equal "POST", request.method
     assert_equal "/jobs", request.path
     assert_equal API_KEY, request.headers["x-api-key"]
-    assert_equal "tornado-sdk-ruby/0.1.0", request.headers["user-agent"]
+    assert_equal "tornado-sdk-ruby/#{TornadoAPI::VERSION}", request.headers["user-agent"]
     assert_equal "application/json", request.headers["content-type"]
     assert_equal "application/json", request.headers["accept"]
     assert_equal({ "url" => VIDEO }, request.json)
@@ -59,6 +59,17 @@ class ClientTest < TornadoTest
                    "region" => "us-east-1", "access_key" => "AKIAEXAMPLE", "secret_key" => "s3cr3t",
                    "folder_prefix" => "downloads/" }, body["storage"])
     assert_equal "# Netscape HTTP Cookie File\n", body["cookies"]
+  end
+
+  def test_create_job_timeout_applies_to_that_call_only
+    2.times { @server.enqueue(201, { "job_id" => JOB_ID }, delay: 0.6) }
+    c = client(timeout: 0.2)
+
+    assert_equal JOB_ID, c.create_job(VIDEO, timeout: 5).job_id
+    assert_equal({ "url" => VIDEO }, @server.last_request.json)
+    assert_raises(TornadoAPI::RequestTimeoutError) { c.create_job(VIDEO) }
+    assert_raises(ArgumentError) { c.create_job(VIDEO, timeout: 0) }
+    assert_equal 2, @server.requests.size
   end
 
   def test_create_job_accepts_storage_as_hash
@@ -230,6 +241,32 @@ class ClientTest < TornadoTest
 
     retried = @server.requests.select { |r| r.method == "POST" }.map(&:path)
     assert_equal %w[/jobs/4/retry /jobs/3/retry /jobs/2/retry /jobs/1/retry], retried
+  end
+
+  def test_each_job_with_a_status_lets_the_block_change_that_status
+    jobs = Array.new(5) { |n| { "id" => n.to_s, "status" => "Pending" } }
+    @server.handle do |request|
+      if request.method == "DELETE"
+        jobs.find { |job| request.path == "/jobs/#{job['id']}" }["status"] = "Cancelled"
+        next [200, { "status" => "cancelled" }]
+      end
+      offset = request.params["offset"].to_i
+      pending = jobs.select { |job| job["status"] == "Pending" }
+      [200, { "jobs" => pending[offset, 2] || [], "total" => pending.size, "limit" => 2, "offset" => offset }]
+    end
+    c = client
+
+    c.each_job(status: :pending, page_size: 2) { |job| c.cancel_job(job.id) }
+
+    assert_equal ["Cancelled"], jobs.map { |job| job["status"] }.uniq
+    assert_equal %w[GET GET GET DELETE DELETE DELETE DELETE DELETE], @server.requests.map(&:method)
+  end
+
+  def test_each_job_without_a_status_reads_pages_as_needed
+    @server.enqueue(200, { "jobs" => [{ "id" => "1" }, { "id" => "2" }], "total" => 4, "limit" => 2, "offset" => 0 })
+
+    assert_equal "1", client.each_job(page_size: 2).first.id
+    assert_equal 1, @server.requests.size
   end
 
   def test_cancel_job

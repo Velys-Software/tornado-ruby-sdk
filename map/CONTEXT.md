@@ -12,7 +12,7 @@ Tout le code de la bibliothèque est actif. Les tests et exemples ne sont pas li
 
 | Nom | Sens 1 | Sens 2 |
 |---|---|---|
-| Événement | Événement de job : `lib/tornadoapi/webhook.rb:14` | Événement d'organisation, même classe : `lib/tornadoapi/webhook.rb:58` |
+| Événement | Événement de job : `lib/tornadoapi/webhook.rb:14` | Événement d'organisation, même classe : `lib/tornadoapi/webhook.rb:59` |
 
 ## Frontières
 

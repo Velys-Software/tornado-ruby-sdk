@@ -89,6 +89,10 @@ module TornadoAPI
     }.freeze
     private_constant :REQUEST_CLASSES
 
+    LOST_CREATION = ". The API confirmed the request: the job or batch was created but its ID was lost. " \
+                    "Look for it with `jobs` before sending the request again"
+    private_constant :LOST_CREATION
+
     attr_reader :base_url, :timeout, :open_timeout, :max_retries,
                 :initial_retry_delay, :max_retry_delay
 
@@ -107,9 +111,11 @@ module TornadoAPI
     # @param retry_non_idempotent [Boolean] also retry the calls that create
     #   jobs (`create_job`, `create_bulk_jobs`, `retry_job`) after a 5xx or a
     #   connection lost mid-request. Off by default: such a failure can follow
-    #   a job creation, and the API documents no idempotency key.
-    # @param logger [Logger, nil] receives one line per request and retry.
-    #   Headers and bodies are never logged.
+    #   a job creation, and the API documents no idempotency key. A creation
+    #   confirmed by a 2xx status is never sent again.
+    # @param logger [Logger, nil] receives one line per request and retry, and
+    #   the warnings (written to stderr without a logger). Headers and bodies
+    #   are never logged.
     def initialize(api_key: nil, base_url: DEFAULT_BASE_URL, timeout: 30, open_timeout: 10,
                    max_retries: 3, initial_retry_delay: 0.5, max_retry_delay: 60,
                    retry_non_idempotent: false, logger: nil)
@@ -128,6 +134,7 @@ module TornadoAPI
       @max_retry_delay = positive_number(max_retry_delay, "max_retry_delay")
       @retry_non_idempotent = retry_non_idempotent ? true : false
       @logger = logger
+      @ignored_proxies = []
     end
 
     # The API key is never shown.
@@ -147,7 +154,12 @@ module TornadoAPI
     # Spotify show URL creates a batch of jobs instead of one job: check
     # {JobCreation#batch?}.
     #
+    # Listing a large playlist, channel or show can take minutes: give those
+    # calls a longer `timeout`. After a timeout or a 5xx the batch can still be
+    # created: look for it with {#jobs} before sending the URL again.
+    #
     # @param url [String] video, playlist, channel or show URL
+    # @param timeout [Numeric, nil] replaces the client `timeout` for this call
     # @param options [Hash] documented options: `format`, `video_codec`,
     #   `audio_codec`, `audio_bitrate`, `video_quality`, `filename`, `folder`,
     #   `webhook_url`, `audio_only`, `download_subtitles`,
@@ -158,9 +170,10 @@ module TornadoAPI
     #   ({Storage} or Hash), `storage_provider`, `paused`, `cookies`.
     #   Options left nil are not sent.
     # @return [JobCreation]
-    def create_job(url, **options)
+    def create_job(url, timeout: nil, **options)
+      timeout = timeout.nil? ? @timeout : positive_number(timeout, "timeout")
       body = { "url" => require_string(url, "url") }.merge(encode_options(options, JOB_OPTIONS))
-      JobCreation.new(request(:post, "/jobs", body: body, replay_safe: false))
+      JobCreation.new(request(:post, "/jobs", body: body, replay_safe: false, timeout: timeout))
     end
 
     # Reads a job (`GET /jobs/{id}`).
@@ -189,42 +202,38 @@ module TornadoAPI
 
     # Iterates over every job by following `offset`, one page per request.
     # Jobs created while iterating shift the pages: a job read twice is yielded
-    # once. To cancel the jobs of a status filter, collect them first (`to_a`):
-    # jobs leaving the filter would make the next pages skip others.
+    # once. With `status`, every page is read before the first job is yielded,
+    # so the block can cancel or retry the jobs it receives.
     #
     # @param status [String, Symbol, nil] same filter as {#jobs}
     # @param page_size [Integer]
     # @yieldparam job [Job]
     # @return [Enumerator<Job>] when no block is given
-    def each_job(status: nil, page_size: 100)
-      return enum_for(:each_job, status: status, page_size: page_size) unless block_given?
+    def each_job(status: nil, page_size: 100, &block)
+      return enum_for(:each_job, status: status, page_size: page_size) unless block
 
       page_size = integer_value(page_size, "page_size")
       raise ArgumentError, "page_size must be positive" unless page_size.positive?
 
-      offset = 0
-      seen = {}
-      loop do
-        page = jobs(limit: page_size, offset: offset, status: status)
-        items = page.jobs || []
-        items.each do |item|
-          next if item.id && seen.key?(item.id)
-
-          seen[item.id] = true
-          yield item
-        end
-        offset += items.size
-        # `total` is 0 when the API could not count the jobs.
-        break if items.empty? || (page.total.to_i.positive? && offset >= page.total)
-      end
+      listing = enum_for(:each_listed_job, status, page_size)
+      # A job leaving the filter would shift the pages not read yet.
+      listing = listing.to_a if status
+      listing.each(&block)
       nil
     end
 
-    # Cancels a queued or in-flight job (`DELETE /jobs/{id}`).
+    # Cancels a queued or in-flight job (`DELETE /jobs/{id}`). When the answer
+    # of a first attempt was lost and the next one is refused, the job is read:
+    # a job already `Cancelled` is a success.
     #
     # @return [Cancellation] `status` is `cancelled` or `cancelling`
     def cancel_job(id)
-      Cancellation.new(request(:delete, "/jobs/#{path_segment(id)}"))
+      answer = request(:delete, "/jobs/#{path_segment(id)}") do |refusal, _first_failure|
+        raise refusal unless cancelled_job?(id)
+
+        { "message" => "Job already cancelled by an earlier attempt", "job_id" => id, "status" => "cancelled" }
+      end
+      Cancellation.new(answer)
     end
 
     # Creates a new job from a `Failed`, `Warning` or `Cancelled` job
@@ -243,7 +252,11 @@ module TornadoAPI
     # @return [FileDeletion]
     def delete_job_file(id, storage: nil)
       body = storage.nil? ? nil : { "storage" => encode_storage(storage) }
-      FileDeletion.new(request(:delete, "/jobs/#{path_segment(id)}/file", body: body))
+      answer = request(:delete, "/jobs/#{path_segment(id)}/file", body: body) do |refusal, first_failure|
+        # "No file to delete" can be the work of the attempt that failed.
+        raise first_failure, cause: refusal
+      end
+      FileDeletion.new(answer)
     end
 
     # Polls a job until it reaches a final status (`Completed`, `Failed`,
@@ -355,67 +368,138 @@ module TornadoAPI
 
     private
 
+    def each_listed_job(status, page_size)
+      offset = 0
+      seen = {}
+      loop do
+        page = jobs(limit: page_size, offset: offset, status: status)
+        items = page.jobs || []
+        items.each do |item|
+          next if item.id && seen.key?(item.id)
+
+          seen[item.id] = true
+          yield item
+        end
+        offset += items.size
+        # `total` is 0 when the API could not count the jobs.
+        break if items.empty? || (page.total.to_i.positive? && offset >= page.total)
+      end
+    end
+
+    def cancelled_job?(id)
+      job(id).cancelled?
+    rescue Error
+      false
+    end
+
     # ------------------------------------------------------------------
     # Transport
     # ------------------------------------------------------------------
 
-    # @param replay_safe [Boolean] whether sending the request twice is
-    #   harmless; governs retries after 5xx and mid-request failures.
-    def request(method, path, query: nil, body: nil, replay_safe: true)
+    # @param replay_safe [Boolean] false for the calls that create jobs, where
+    #   sending the request twice is harmful; governs retries after 5xx and
+    #   mid-request failures.
+    # @yieldparam refusal [BadRequestError] 400 received although an earlier
+    #   attempt may have reached the API and done the work
+    # @yieldparam first_failure [Error] failure of that earlier attempt
+    # @yieldreturn [Hash] the answer to use instead of raising the 400
+    def request(method, path, query: nil, body: nil, replay_safe: true, timeout: @timeout)
       uri = build_uri(path, query)
       label = "#{method.to_s.upcase} #{uri.path}"
       retry_unsafe = replay_safe || @retry_non_idempotent
       attempt = 0
+      first_failure = nil
 
       loop do
         started = monotonic_now
-        sent = false
+        sent = created = false
         begin
-          response = perform(method, uri, body) { sent = true }
+          response = perform(method, uri, body, timeout) do |head|
+            sent = true
+            created = !replay_safe && head.is_a?(Net::HTTPSuccess)
+          end
         rescue *NETWORK_ERRORS => e
-          raise network_error(e, label) if attempt >= @max_retries || (sent && !retry_unsafe)
+          failure = network_error(e, label, created)
+          raise failure if created || attempt >= @max_retries || (sent && !retry_unsafe)
 
+          first_failure ||= failure if sent
           attempt = wait_before_retry(label, attempt, e.class.name)
           next
         end
 
         status = response.code.to_i
         log(:info) { "#{label} -> #{status} (#{((monotonic_now - started) * 1000).round} ms)" }
-        return parse_success(response, status) if status.between?(200, 299)
+        return parse_success(response, status, created) if status.between?(200, 299)
 
         error = build_api_error(response, status)
+        return yield(error, first_failure) if status == 400 && first_failure && block_given?
+
         delay = retry_delay_for(error, attempt, retry_unsafe)
         raise error if delay.nil?
 
+        first_failure ||= error if status >= 500
         attempt = wait_before_retry(label, attempt, "HTTP #{status}", delay)
       end
     end
 
-    # Yields once connected, just before the request is sent.
-    def perform(method, uri, body)
-      http = Net::HTTP.new(uri.hostname, uri.port, *https_proxy(uri))
+    # Yields once connected, just before the request is sent, then yields the
+    # Net::HTTPResponse once its status and headers are read, before its body.
+    def perform(method, uri, body, timeout)
+      http = Net::HTTP.new(uri.hostname, uri.port, *proxy_settings(uri))
       http.use_ssl = uri.scheme == "https"
       http.open_timeout = @open_timeout
-      http.read_timeout = @timeout
-      http.write_timeout = @timeout
+      http.read_timeout = timeout
+      http.write_timeout = timeout
       # Retries are handled here, with backoff and per-endpoint rules.
       http.max_retries = 0
       # A cut response would otherwise pass for a complete one (Ruby 3.1+).
       http.ignore_eof = false if http.respond_to?(:ignore_eof=)
       http.start do |connection|
         yield
-        connection.request(build_request(method, uri, body))
+        connection.request(build_request(method, uri, body)) { |head| yield head }
       end
     end
 
-    # Net::HTTP only reads `http_proxy`, even for an https URL.
-    def https_proxy(uri)
-      proxy = uri.find_proxy if uri.scheme == "https"
-      return unless proxy&.scheme == "http"
+    # Proxy arguments of Net::HTTP.new, which on its own reads only
+    # `http_proxy`, fails on a value without scheme and turns the `+` of a
+    # password into a space.
+    def proxy_settings(uri)
+      env = ENV.to_h
+      %w[http_proxy HTTP_PROXY CGI_HTTP_PROXY https_proxy HTTPS_PROXY].each do |name|
+        value = env[name].to_s
+        env[name] = "http://#{value}" unless value.empty? || value.b.match?(%r{\A\w[\w+.-]*://})
+      end
+      [uri.scheme, "http"].uniq.each do |scheme|
+        proxy = find_http_proxy(uri, scheme, env)
+        next unless proxy
 
-      credentials = [proxy.user, proxy.password].map { |part| part && URI.decode_www_form_component(part) }
-      [proxy.hostname, proxy.port, *credentials]
+        credentials = [proxy.user, proxy.password].map do |part|
+          part && URI.decode_www_form_component(part.gsub("+", "%2B"))
+        end
+        return [proxy.hostname, proxy.port, *credentials]
+      end
+      # An explicit nil keeps Net::HTTP from reading the environment itself.
+      [nil]
+    end
+
+    def find_http_proxy(uri, scheme, env)
+      target = uri.dup
+      target.scheme = scheme
+      proxy = target.find_proxy(env)
+      return proxy if proxy.nil? || (proxy.scheme == "http" && !proxy.hostname.to_s.empty?)
+
+      warn_ignored_proxy(scheme)
     rescue URI::InvalidURIError
+      warn_ignored_proxy(scheme)
+    end
+
+    # Once per client. The value is not shown: it can hold a password.
+    def warn_ignored_proxy(scheme)
+      return if @ignored_proxies.include?(scheme)
+
+      @ignored_proxies << scheme
+      message = "#{scheme}_proxy is ignored: the value must be http://host:port or host:port"
+      @logger ? log(:warn) { message } : warn("[tornadoapi] #{message}")
       nil
     end
 
@@ -450,15 +534,16 @@ module TornadoAPI
       URI.parse(url)
     end
 
-    def parse_success(response, status)
+    def parse_success(response, status, created)
       text = response_text(response)
       return {} if status == 204
 
       parsed = parse_json(text)
       return parsed if parsed.is_a?(Hash)
 
-      raise InvalidResponseError.new("Expected a JSON object in the HTTP #{status} response",
-                                     status: status, body: text[0, 500])
+      message = "Expected a JSON object in the HTTP #{status} response"
+      message += LOST_CREATION if created
+      raise InvalidResponseError.new(message, status: status, body: text[0, 500])
     end
 
     def build_api_error(response, status)
@@ -536,11 +621,12 @@ module TornadoAPI
       attempt + 1
     end
 
-    def network_error(error, label)
+    def network_error(error, label, created)
+      note = LOST_CREATION if created
       if error.is_a?(Timeout::Error) || error.is_a?(Errno::ETIMEDOUT)
-        RequestTimeoutError.new("#{label} timed out (#{error.class})")
+        RequestTimeoutError.new("#{label} timed out (#{error.class})#{note}")
       else
-        ConnectionError.new("#{label} failed: #{error.class}: #{error.message}")
+        ConnectionError.new("#{label} failed: #{error.class}: #{error.message}#{note}")
       end
     end
 

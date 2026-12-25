@@ -279,12 +279,109 @@ class ErrorsTest < TornadoTest
     end
   end
 
+  def test_confirmed_creation_is_never_resent
+    created = "HTTP/1.1 201 Created\r\nContent-Length: 50\r\n\r\n{\"job_id\":"
+    # Before Ruby 3.1, net-http hands over the cut body as if it were complete.
+    lost = [TornadoAPI::ConnectionError, TornadoAPI::InvalidResponseError, TornadoAPI::RequestTimeoutError]
+    [false, true].each do |hold|
+      with_raw_server(created, hold: hold) do |port, received|
+        c = RecordingClient.new(api_key: API_KEY, base_url: "http://127.0.0.1:#{port}", timeout: 0.2,
+                                retry_non_idempotent: true)
+        calls = [-> { c.create_job("https://youtu.be/x") }, -> { c.create_bulk_jobs(["https://youtu.be/x"]) },
+                 -> { c.retry_job(JOB_ID) }]
+
+        calls.each { |call| assert_match(/created but its ID was lost/, assert_raises(*lost, &call).message) }
+        assert_equal calls.size, received.size
+      end
+    end
+  end
+
+  def test_unconfirmed_creation_does_not_claim_a_job_was_created
+    with_raw_server("") do |port, received|
+      c = RecordingClient.new(api_key: API_KEY, base_url: "http://127.0.0.1:#{port}", max_retries: 1,
+                              retry_non_idempotent: true)
+
+      error = assert_raises(TornadoAPI::ConnectionError) { c.create_job("https://youtu.be/x") }
+
+      refute_match(/created/, error.message)
+      assert_equal 2, received.size
+    end
+  end
+
   def test_empty_success_body_raises_invalid_response
     @server.enqueue(201, nil)
 
     error = assert_raises(TornadoAPI::InvalidResponseError) { client.create_job("https://youtu.be/x") }
 
     assert_equal 201, error.status
+    assert_match(/created but its ID was lost/, error.message)
+  end
+
+  NOT_CANCELLABLE = { "error" => "Job cannot be cancelled (already finished)" }.freeze
+
+  def test_cancel_refused_after_a_lost_attempt_succeeds_when_the_job_is_cancelled
+    failures = [[502, nil, {}], [200, { "status" => "cancelled" }, { delay: 1.0 }]]
+    failures.each do |status, body, options|
+      @server.enqueue(status, body, **options)
+      @server.enqueue(400, NOT_CANCELLABLE)
+      @server.enqueue(200, { "id" => JOB_ID, "status" => "Cancelled" })
+
+      result = client(timeout: 0.2).cancel_job(JOB_ID)
+
+      assert_predicate result, :cancelled?
+      assert_equal JOB_ID, result.job_id
+    end
+    assert_equal %w[DELETE DELETE GET] * 2, @server.requests.map(&:method)
+  end
+
+  def test_cancel_refused_after_a_lost_attempt_raises_when_the_job_is_not_cancelled
+    [[200, { "id" => JOB_ID, "status" => "Completed" }], [404, { "error" => "Job not found" }]].each do |status, body|
+      @server.enqueue(500, { "error" => "Failed to cancel job" })
+      @server.enqueue(400, NOT_CANCELLABLE)
+      @server.enqueue(status, body)
+
+      error = assert_raises(TornadoAPI::BadRequestError) { client.cancel_job(JOB_ID) }
+
+      assert_equal NOT_CANCELLABLE["error"], error.code
+    end
+  end
+
+  def test_cancel_refused_after_a_rate_limit_is_reported_as_is
+    @server.enqueue(429, { "error" => "rate_limit_exceeded", "retry_after" => 1 })
+    @server.enqueue(400, NOT_CANCELLABLE)
+
+    assert_raises(TornadoAPI::BadRequestError) { client.cancel_job(JOB_ID) }
+    assert_equal 2, @server.requests.size
+  end
+
+  def test_file_deletion_refused_after_a_lost_attempt_raises_the_first_failure
+    no_file = { "error" => "Job has no file to delete" }
+    @server.enqueue(504, { "error" => "Storage delete timed out" })
+    @server.enqueue(503, nil)
+    @server.enqueue(400, no_file)
+    first = assert_raises(TornadoAPI::ServerError) { client.delete_job_file(JOB_ID) }
+
+    assert_equal 504, first.status
+    assert_kind_of TornadoAPI::BadRequestError, first.cause
+
+    @server.enqueue(200, { "message" => "File deleted successfully" }, delay: 1.0)
+    @server.enqueue(400, no_file)
+    assert_raises(TornadoAPI::RequestTimeoutError) { client(timeout: 0.2).delete_job_file(JOB_ID) }
+
+    @server.enqueue(400, no_file)
+    assert_raises(TornadoAPI::BadRequestError) { client.delete_job_file(JOB_ID) }
+  end
+
+  def test_file_deletion_refused_after_an_attempt_that_never_left_is_reported_as_is
+    @server.enqueue(400, { "error" => "Job has no file to delete" })
+    c = client
+    refusals = [Errno::ECONNREFUSED]
+    c.define_singleton_method(:perform) do |*args, &block|
+      refusals.empty? ? super(*args, &block) : raise(refusals.shift)
+    end
+
+    assert_raises(TornadoAPI::BadRequestError) { c.delete_job_file(JOB_ID) }
+    assert_equal 1, c.sleeps.size
   end
 
   def test_https_requests_use_the_https_proxy_and_report_its_refusal
@@ -313,15 +410,57 @@ class ErrorsTest < TornadoTest
     end
   end
 
-  def test_unusable_https_proxy_values_are_ignored
-    %w[127.0.0.1:1 socks5://127.0.0.1:1].each do |value|
-      with_env("https_proxy" => value) do
-        c = RecordingClient.new(api_key: API_KEY, base_url: "https://127.0.0.2:1", max_retries: 0)
+  def test_proxy_values_in_every_accepted_form
+    {
+      "127.0.0.1:%d" => nil,
+      "user:p+ss@127.0.0.1:%d" => "user:p+ss",
+      "http://127.0.0.1:%d" => nil,
+      "http://user:p+ss%%40%%25@127.0.0.1:%d" => "user:p+ss@%"
+    }.each do |value, credentials|
+      [%w[https_proxy https], %w[HTTPS_PROXY https], %w[http_proxy http]].each do |name, scheme|
+        with_raw_server("HTTP/1.1 407 Refused\r\nContent-Length: 0\r\n\r\n") do |port, received|
+          with_env(name => format(value, port)) do
+            c = RecordingClient.new(api_key: API_KEY, base_url: "#{scheme}://api.example.test", max_retries: 0)
 
-        error = assert_raises(TornadoAPI::ConnectionError) { c.usage }
+            assert_silent { assert_raises(TornadoAPI::Error) { c.usage } }
 
-        assert_includes error.message, "127.0.0.2"
+            assert_equal 1, received.size, "#{name}=#{value}"
+            assert_match(%r{\A(CONNECT api\.example\.test:443|GET http://api\.example\.test/usage) }, received.first)
+            sent = received.first[/^Proxy-Authorization: Basic (.*)\r$/i, 1]&.unpack1("m")
+            credentials ? assert_equal(credentials, sent) : assert_nil(sent)
+          end
+        end
       end
+    end
+  end
+
+  def test_unusable_proxy_values_are_ignored_with_one_warning
+    with_raw_server("HTTP/1.1 407 Refused\r\nContent-Length: 0\r\n\r\n") do |port, received|
+      %W[https://user:s3cret@127.0.0.1:#{port} socks5://user:s3cret@127.0.0.1:#{port}
+         http://user:s3cret@bad_host^:#{port} http://user:s3cret%zz@127.0.0.1:#{port}
+         user:s3cret\xFF@127.0.0.1:#{port} http://].each do |value|
+        [%w[https_proxy https], %w[http_proxy http]].each do |name, scheme|
+          with_env(name => value) do
+            # An address reserved for documentation: a loopback one never uses the proxy.
+            options = { api_key: API_KEY, base_url: "#{scheme}://192.0.2.1:1", open_timeout: 0.02, max_retries: 1 }
+            log = StringIO.new
+            _, stderr = capture_io do
+              assert_raises(TornadoAPI::ConnectionError) { RecordingClient.new(**options).usage }
+            end
+            assert_silent do
+              assert_raises(TornadoAPI::ConnectionError) do
+                RecordingClient.new(**options, logger: Logger.new(log)).usage
+              end
+            end
+
+            [stderr, log.string].each do |output|
+              assert_equal 1, output.scan("#{name} is ignored").size, "#{value}: #{output}"
+              refute_includes output, "s3cret"
+            end
+          end
+        end
+      end
+      assert_empty received
     end
   end
 
@@ -361,24 +500,37 @@ class ErrorsTest < TornadoTest
     assert_equal "{\"private_key\":\"PK\"}", storage.to_h["service_account_json"]
     assert_raises(ArgumentError) { TornadoAPI::Storage.blob(account_name: "a", container: "c") }
   end
+
   private
 
-  # Sends `response` verbatim to each connection, then closes it.
-  def with_raw_server(response)
+  # Sends `response` verbatim to each connection, then closes it, or leaves
+  # it open with `hold`.
+  def with_raw_server(response, hold: false)
     server = TCPServer.new("127.0.0.1", 0)
     received = []
+    held = []
     acceptor = Thread.new do
       loop do
         socket = server.accept
-        received << socket.readpartial(65_536)
+        received << read_raw_request(socket)
         socket.write(response)
-        socket.close
+        hold ? held << socket : socket.close
       end
     end
     yield server.addr[1], received
   ensure
     acceptor&.kill
     server&.close
+    held&.each(&:close)
+  end
+
+  # Reads the body too: closing on unread data resets the connection.
+  def read_raw_request(socket)
+    data = socket.readpartial(65_536)
+    head, body = data.split("\r\n\r\n", 2)
+    missing = head[/^Content-Length: (\d+)/i, 1].to_i - body.to_s.bytesize
+    data << socket.read(missing) if missing.positive?
+    data
   end
 
   def with_env(values)

@@ -24,9 +24,9 @@ Relevés sur `main` le 2026-12-05. Univers : `live` actif, `leftover` résiduel,
 | job-status | Statuts d'un job et statuts terminaux | live | `lib/tornadoapi/models.rb:5`, `:20` |
 | wait | Attente d'un job ou d'un lot jusqu'à un statut terminal | live | `lib/tornadoapi/client.rb:256`, `:314`, `:541` |
 | bulk | Création de plusieurs jobs en une requête | live | `lib/tornadoapi/client.rb:274`, `lib/tornadoapi/models.rb:230` |
-| batch | Lot : lecture, renommage, démarrage | live | `lib/tornadoapi/client.rb:285`, `:294`, `:302`, `lib/tornadoapi/models.rb:272` |
-| metadata | Métadonnées d'une URL, Short YouTube, vidéo d'émission Spotify | live | `lib/tornadoapi/client.rb:326`, `:333`, `:342`, `lib/tornadoapi/models.rb:337` |
-| usage | Consommation du compte | live | `lib/tornadoapi/client.rb:349`, `lib/tornadoapi/models.rb:395` |
+| batch | Lot : lecture, renommage, démarrage | live | `lib/tornadoapi/client.rb:285`, `:294`, `:302`, `lib/tornadoapi/models.rb:275` |
+| metadata | Métadonnées d'une URL, Short YouTube, vidéo d'émission Spotify | live | `lib/tornadoapi/client.rb:326`, `:333`, `:342`, `lib/tornadoapi/models.rb:340` |
+| usage | Consommation du compte | live | `lib/tornadoapi/client.rb:349`, `lib/tornadoapi/models.rb:398` |
 | storage | Destination de stockage portée par le job ou par le compte | live | `lib/tornadoapi/storage.rb:17` |
 | errors | Hiérarchie des erreurs par statut HTTP | live | `lib/tornadoapi/errors.rb:5`, `:53`, `:127` |
 | retry | Nouvelles tentatives sur 429 et 5xx | live | `lib/tornadoapi/client.rb:497`, `:509` |

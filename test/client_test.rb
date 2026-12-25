@@ -275,6 +275,15 @@ class ClientTest < TornadoTest
     )
     assert_equal 3, result.total_jobs
     assert_equal %w[a b c], result.job_ids
+    assert_nil result.rejected_jobs
+  end
+
+  def test_create_bulk_jobs_reports_rejected_items
+    @server.enqueue(201, { "batch_id" => "b1", "total_jobs" => 1, "job_ids" => %w[a], "rejected_jobs" => [1] })
+
+    result = client.create_bulk_jobs(%w[https://youtube.com/watch?v=video1 https://youtube.com/watch?v=video2])
+
+    assert_equal [1], result.rejected_jobs
   end
 
   def test_create_bulk_jobs_rejects_options_the_route_does_not_accept

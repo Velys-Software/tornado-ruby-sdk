@@ -232,6 +232,9 @@ module TornadoAPI
     # Jobs accepted; can be lower than the number submitted.
     attribute :total_jobs
     attribute :job_ids
+    # Positions in the submitted jobs (from 0) of the items that could not be
+    # queued; submit them again. Nil when every item was accepted.
+    attribute :rejected_jobs
   end
 
   # Response of `DELETE /jobs/{id}`.

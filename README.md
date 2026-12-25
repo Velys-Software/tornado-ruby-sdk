@@ -220,7 +220,7 @@ end
 ## Retries and timeouts
 
 ```ruby
-require "logger"
+require "logger" # with Bundler on Ruby 4.0 or later, add gem "logger" to your Gemfile
 
 client = TornadoAPI::Client.new(
   api_key: ENV.fetch("TORNADO_API_KEY"),

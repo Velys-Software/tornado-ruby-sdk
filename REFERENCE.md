@@ -1,8 +1,8 @@
 # Tornado Ruby SDK reference
 
-Describes the source at commit `d1c8936` (2026-12-25).
+Describes version 0.1.0 of the SDK.
 
-This page lists the whole public surface of the SDK. For a guided introduction, read the [README](README.md). For the meaning of every API field, read the [API documentation](https://docs.tornadoapi.io).
+This page lists the main types and methods of the SDK. For a guided introduction, read the [README](README.md). For the meaning of every API field, read the [API documentation](https://docs.tornadoapi.io).
 
 ## Contents
 
@@ -91,20 +91,20 @@ Pass these as keywords. An unknown option raises `ArgumentError` before any requ
 | `video_codec` | `video_codec` | yes | `copy`, `h264`, `h265`, `hevc`, `vp9`, `vp8` |
 | `audio_codec` | `audio_codec` | yes | `copy`, `aac`, `opus`, `mp3`, `vorbis` |
 | `audio_bitrate` | `audio_bitrate` | yes | Audio bitrate, for example `192k` |
-| `video_quality` | `video_quality` | yes | CRF value, 0 to 51 |
+| `video_quality` | `video_quality` | yes | CRF value, 0 to 51 (lower is better); used only when the video codec is not `copy` |
 | `quality_preset` | `quality_preset` | yes | `highest`, `high`, `medium`, `low`, `lowest` |
 | `max_resolution` | `max_resolution` | yes | `best`, `2160`, `1440`, `1080`, `720`, `480`, `360`, `240`, `144`, `lowest` |
 | `filename` | `filename` | per item | Output file name; for bulk, set it on each item |
 | `folder` | `folder` | yes | Folder prefix of the delivered file |
 | `audio_only` | `audio_only` | yes | Deliver audio only; set the format explicitly |
 | `download_subtitles` | `download_subtitles` | yes | Also deliver subtitles |
-| `download_thumbnail` | `download_thumbnail` | yes | Also deliver the thumbnail |
+| `download_thumbnail` | `download_thumbnail` | yes | Also deliver the thumbnail. Do not rely on it for YouTube: the job can complete without one |
 | `clip_start` | `clip_start` | yes | Start of a single clip, for example `00:01:30` |
 | `clip_end` | `clip_end` | yes | End of a single clip |
-| `clips` | `clips` | no | Several clips (1 to 100) from one source; replaces the single clip fields |
+| `clips` | `clips` | no | Several clips (1 to 100) from one source; cannot be combined with the single clip fields |
 | `live_recording` | `live_recording` | yes | Record a live stream |
 | `live_from_start` | `live_from_start` | yes | Record the live stream from its beginning |
-| `max_duration` | `max_duration` | yes | Maximum duration, in seconds |
+| `max_duration` | `max_duration` | yes | Maximum recording time of a live stream, in seconds. On-demand videos are delivered, and billed, in full |
 | `wait_for_video` | `wait_for_video` | yes | Wait for a scheduled stream |
 | `webhook_url` | `webhook_url` | yes | URL that receives the job notifications |
 | `enable_progress_webhook` | `enable_progress_webhook` | no | Also send `progress` notifications |
@@ -131,8 +131,8 @@ The main readers of `Job` are:
 | `id` | Job ID |
 | `status` | Current status, see [Waiting for completion](#waiting-for-completion) |
 | `step` | Processing step while the job runs |
-| `s3_url` | Delivery URL of the main file; use it unchanged, query string included |
-| `s3_key` | Storage key of the main file |
+| `s3_url` | Delivery URL of the main file; use it unchanged, query string included. Filled by `job` and `wait_for_job`, empty in `jobs` |
+| `s3_key` | Storage key of the main file. Filled by `jobs` only, empty after `job` and `wait_for_job` |
 | `subtitle_url` | Delivery URL of the subtitles |
 | `thumbnail_url` | Delivery URL of the thumbnail |
 | `clip_files` | One entry per clip, in request order |
@@ -178,7 +178,7 @@ When the time is over, `WaitTimeoutError` is raised, with `resource_id`, `timeou
 A bulk request and a batch are different things:
 
 - A **bulk request** submits 1 to 100 URLs that share the same options. Its `batch_id` groups the jobs, but it cannot be read with `GET /batch/{id}`: follow each returned job ID. The API can accept only part of the list: compare the returned total with the number of URLs you sent. `rejected_jobs` in the response then gives the refused positions, from 0. Read it with `bulk["rejected_jobs"]`.
-- A **batch** is created by the API when the URL of a job is a playlist, a channel or a Spotify show. It has its own status and counters.
+- A **batch** is created by the API when the URL of a job is a playlist, a channel or a Spotify show. It has its own status and counters. A video link that also names a playlist (`watch?v=…&list=PL…`) counts as a playlist: every video is downloaded, and each one is billed.
 
 | Batch status | Meaning |
 |---|---|
@@ -233,9 +233,13 @@ The wait doubles at each attempt, with random jitter between 50% and 100%. When 
 
 Redirects are not followed.
 
+**Before you submit again after an error:** an error without a response does not prove that nothing was created. The API can keep creating jobs, for example for a long channel, after the client gave up. Look at `jobs` first, because a second submission is downloaded and billed too.
+
+The end of a wait does not stop the job: it continues on the server. [Cancelling a job](https://docs.tornadoapi.io/api-reference/jobs/cancel) while it downloads is billed for the data already downloaded.
+
 ## Webhooks
 
-Tornado has two families of notifications. Endpoints created for an organization in the dashboard can carry a shared key in the `X-Tornado-Webhook-Key` header. Notifications sent to the `webhook_url` of a job can carry an `X-Tornado-Signature` header of the form `t=<unix-seconds>,v1=<hex-hmac>` when signing is enabled for your key.
+Tornado has two families of notifications. Endpoints created for an organization in the dashboard use one of two modes, chosen there: a shared key in the `X-Tornado-Webhook-Key` header, or an HMAC signature in `X-Tornado-Signature`. In signature mode the shared key is not sent, so check the mode of your endpoint first. Notifications sent to the `webhook_url` of a job can carry an `X-Tornado-Signature` header of the form `t=<unix-seconds>,v1=<hex-hmac>` when signing is enabled for your key.
 
 | Family | Event | Sent when |
 |---|---|---|
@@ -292,6 +296,7 @@ bulk = client.create_bulk_jobs(
   folder: "my-folder"
 )
 puts bulk.job_ids
+puts "refused: #{bulk["rejected_jobs"]}" if bulk["rejected_jobs"]
 ```
 
 Read every failed job:
@@ -300,7 +305,7 @@ Read every failed job:
 client.each_job(status: "failed") { |job| puts "#{job.id} #{job.failure_kind}" }
 ```
 
-Verify an organization webhook in a Rack application:
+Verify an organization webhook in a Rack application (endpoint in shared key mode):
 
 ```ruby
 app = lambda do |env|

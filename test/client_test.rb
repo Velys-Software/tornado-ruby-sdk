@@ -18,7 +18,7 @@ class ClientTest < TornadoTest
     assert_equal "POST", request.method
     assert_equal "/jobs", request.path
     assert_equal API_KEY, request.headers["x-api-key"]
-    assert_equal "tornado-sdk-ruby/0.1.0", request.headers["user-agent"]
+    assert_equal "tornado-sdk-ruby/#{TornadoAPI::VERSION}", request.headers["user-agent"]
     assert_equal "application/json", request.headers["content-type"]
     assert_equal "application/json", request.headers["accept"]
     assert_equal({ "url" => VIDEO }, request.json)
@@ -59,6 +59,17 @@ class ClientTest < TornadoTest
                    "region" => "us-east-1", "access_key" => "AKIAEXAMPLE", "secret_key" => "s3cr3t",
                    "folder_prefix" => "downloads/" }, body["storage"])
     assert_equal "# Netscape HTTP Cookie File\n", body["cookies"]
+  end
+
+  def test_create_job_timeout_applies_to_that_call_only
+    2.times { @server.enqueue(201, { "job_id" => JOB_ID }, delay: 0.6) }
+    c = client(timeout: 0.2)
+
+    assert_equal JOB_ID, c.create_job(VIDEO, timeout: 5).job_id
+    assert_equal({ "url" => VIDEO }, @server.last_request.json)
+    assert_raises(TornadoAPI::RequestTimeoutError) { c.create_job(VIDEO) }
+    assert_raises(ArgumentError) { c.create_job(VIDEO, timeout: 0) }
+    assert_equal 2, @server.requests.size
   end
 
   def test_create_job_accepts_storage_as_hash
@@ -205,6 +216,59 @@ class ClientTest < TornadoTest
     assert_equal 2, @server.requests.size
   end
 
+  def test_each_job_continues_when_the_total_is_unavailable
+    @server.enqueue(200, { "jobs" => [{ "id" => "1" }, { "id" => "2" }], "total" => 0, "limit" => 2, "offset" => 0 })
+    @server.enqueue(200, { "jobs" => [{ "id" => "3" }], "total" => 3, "limit" => 2, "offset" => 2 })
+
+    assert_equal %w[1 2 3], client.each_job(page_size: 2).map(&:id)
+  end
+
+  def test_each_job_yields_a_job_once_when_new_jobs_shift_the_pages
+    jobs = %w[4 3 2 1].map { |id| { "id" => id, "status" => "Failed" } }
+    @server.handle do |request|
+      if request.method == "POST"
+        jobs.unshift({ "id" => "new-#{jobs.size}", "status" => "Pending" })
+        next [201, { "job_id" => jobs.first["id"] }]
+      end
+      offset = request.params["offset"].to_i
+      next [400, { "error" => "endless listing" }] if offset > 20
+
+      [200, { "jobs" => jobs[offset, 2] || [], "total" => jobs.size, "limit" => 2, "offset" => offset }]
+    end
+    c = client
+
+    c.each_job(page_size: 2) { |job| c.retry_job(job.id) if job.failed? }
+
+    retried = @server.requests.select { |r| r.method == "POST" }.map(&:path)
+    assert_equal %w[/jobs/4/retry /jobs/3/retry /jobs/2/retry /jobs/1/retry], retried
+  end
+
+  def test_each_job_with_a_status_lets_the_block_change_that_status
+    jobs = Array.new(5) { |n| { "id" => n.to_s, "status" => "Pending" } }
+    @server.handle do |request|
+      if request.method == "DELETE"
+        jobs.find { |job| request.path == "/jobs/#{job['id']}" }["status"] = "Cancelled"
+        next [200, { "status" => "cancelled" }]
+      end
+      offset = request.params["offset"].to_i
+      pending = jobs.select { |job| job["status"] == "Pending" }
+      [200, { "jobs" => pending[offset, 2] || [], "total" => pending.size, "limit" => 2, "offset" => offset }]
+    end
+    c = client
+
+    c.each_job(status: :pending, page_size: 2) { |job| c.cancel_job(job.id) }
+
+    assert_equal ["Cancelled"], jobs.map { |job| job["status"] }.uniq
+    assert_equal %w[GET GET GET DELETE DELETE DELETE DELETE DELETE], @server.requests.map(&:method)
+  end
+
+  def test_each_job_without_a_status_reads_pages_as_needed
+    @server.enqueue(200, { "jobs" => [{ "id" => "1" }, { "id" => "2" }], "total" => 4, "limit" => 2, "offset" => 0 })
+
+    assert_equal "1", client.each_job(page_size: 2).first.id
+    assert_equal 1, @server.requests.size
+  end
+
   def test_cancel_job
     @server.enqueue(200, { "message" => "Cancellation requested", "job_id" => JOB_ID, "status" => "cancelling" })
 
@@ -275,6 +339,15 @@ class ClientTest < TornadoTest
     )
     assert_equal 3, result.total_jobs
     assert_equal %w[a b c], result.job_ids
+    assert_nil result.rejected_jobs
+  end
+
+  def test_create_bulk_jobs_reports_rejected_items
+    @server.enqueue(201, { "batch_id" => "b1", "total_jobs" => 1, "job_ids" => %w[a], "rejected_jobs" => [1] })
+
+    result = client.create_bulk_jobs(%w[https://youtube.com/watch?v=video1 https://youtube.com/watch?v=video2])
+
+    assert_equal [1], result.rejected_jobs
   end
 
   def test_create_bulk_jobs_rejects_options_the_route_does_not_accept
@@ -417,6 +490,61 @@ class ClientTest < TornadoTest
     assert_match(/still "Processing" after 10 s/, error.message)
   end
 
+  def test_waits_end_at_their_limit_when_the_api_is_silent
+    # The system accepts the connection, and nobody reads it.
+    silent = TCPServer.new("127.0.0.1", 0)
+    c = TornadoAPI::Client.new(api_key: API_KEY, base_url: "http://127.0.0.1:#{silent.addr[1]}", timeout: 5)
+
+    [-> { c.wait_for_job(JOB_ID, timeout: 0.3) }, -> { c.wait_for_batch("b1", timeout: 0.3) }].each do |wait|
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      error = assert_raises(TornadoAPI::WaitTimeoutError, &wait)
+      assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 2
+      assert_kind_of TornadoAPI::RequestTimeoutError, error.cause
+      assert_nil error.last
+    end
+  ensure
+    silent&.close
+  end
+
+  def test_waits_cut_an_answer_that_never_ends
+    slow = TCPServer.new("127.0.0.1", 0)
+    server = Thread.new do
+      socket = slow.accept
+      socket.write("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
+      loop { socket.write(" ") && sleep(0.05) }
+    rescue SystemCallError, IOError
+      nil
+    end
+    c = TornadoAPI::Client.new(api_key: API_KEY, base_url: "http://127.0.0.1:#{slow.addr[1]}", timeout: 5)
+
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    assert_raises(TornadoAPI::WaitTimeoutError) { c.wait_for_job(JOB_ID, timeout: 0.3) }
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 2
+  ensure
+    server&.kill
+    slow&.close
+  end
+
+  def test_waits_do_not_retry_after_their_limit
+    %i[wait_for_job wait_for_batch].each do |name|
+      @server.enqueue(503, { "error" => "unavailable" }, headers: { "Retry-After" => "4" })
+      c = client
+
+      error = assert_raises(TornadoAPI::WaitTimeoutError) { c.public_send(name, JOB_ID, timeout: 2) }
+
+      assert_kind_of TornadoAPI::ServerError, error.cause
+      assert_equal [2.0], c.sleeps
+    end
+    assert_equal 2, @server.requests.size
+  end
+
+  def test_an_error_before_the_limit_of_a_wait_is_raised
+    @server.enqueue(200, { "id" => JOB_ID, "status" => "Processing" })
+    2.times { @server.enqueue(502) }
+
+    assert_raises(TornadoAPI::ServerError) { client(max_retries: 1).wait_for_job(JOB_ID, timeout: 60) }
+  end
+
   def test_wait_for_job_validates_its_arguments
     assert_raises(ArgumentError) { client.wait_for_job(JOB_ID, timeout: 0) }
     assert_raises(ArgumentError) { client.wait_for_job(JOB_ID, interval: -1) }
@@ -466,5 +594,12 @@ class ClientTest < TornadoTest
     TornadoAPI::Client.new(api_key: API_KEY, base_url: "#{@server.url}/").usage
 
     assert_equal "/usage", @server.last_request.path
+  end
+  def test_ipv6_base_url_is_dialed_without_brackets
+    c = RecordingClient.new(api_key: API_KEY, base_url: "http://[::1]:1", max_retries: 0)
+
+    error = assert_raises(TornadoAPI::ConnectionError) { c.usage }
+
+    assert_includes error.message, "TCP connection to ::1:1 "
   end
 end

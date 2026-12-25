@@ -12,16 +12,16 @@ The SDK covers job creation, status, polling, bulk submission, playlist and show
 Requires Ruby 3.0 or later. Install from GitHub with Bundler, in your `Gemfile`:
 
 ```ruby
-gem "tornadoapi", git: "https://github.com/Velys-Software/tornado-ruby-sdk", tag: "v0.1.0"
+gem "tornadoapi", git: "https://github.com/Velys-Software/tornado-ruby-sdk", tag: "v0.1.1"
 ```
 
 Then run `bundle install`. Without Bundler, build the gem from source:
 
 ```bash
-git clone --branch v0.1.0 https://github.com/Velys-Software/tornado-ruby-sdk.git
+git clone --branch v0.1.1 https://github.com/Velys-Software/tornado-ruby-sdk.git
 cd tornado-ruby-sdk
 gem build tornadoapi.gemspec
-gem install ./tornadoapi-0.1.0.gem
+gem install ./tornadoapi-0.1.1.gem
 ```
 
 Registry package coming soon.
@@ -52,13 +52,15 @@ begin
   end
 rescue TornadoAPI::WaitTimeoutError => e
   # The job keeps running on the API side; poll it again later.
-  puts "Still #{e.last.status} after #{e.timeout} s"
+  puts "Still #{e.last&.status || "unknown"} after #{e.timeout} s"
   raise
 end
 
 case job.status
 when TornadoAPI::JobStatus::COMPLETED
   puts "Delivered: #{job.s3_url} (#{job.file_size} bytes, #{job.actual_quality})"
+  # Set when the file does not start at the beginning of the video.
+  puts job.content_notice.message if job.content_notice
 when TornadoAPI::JobStatus::WARNING
   # Content verdict: private, geo_blocked, age_restricted, live_upcoming...
   puts "Not downloadable: #{job.failure_kind || job.error}"
@@ -67,7 +69,7 @@ when TornadoAPI::JobStatus::FAILED
 end
 ```
 
-Defaults: `timeout: 600` seconds, `interval: 3` seconds. `wait_for_batch(batch_id, timeout:, interval:)` does the same for the batches returned by `create_job`.
+Defaults: `timeout: 600` seconds, `interval: 3` seconds. `wait_for_batch(batch_id, timeout:, interval:)` does the same for the batches returned by `create_job`. `timeout` also cuts a read in progress and its retries, within half a second; the `cause` of `WaitTimeoutError` is then the error of the last read, and `last` is `nil` if no read succeeded.
 
 ## Creating jobs
 
@@ -119,17 +121,45 @@ end
 
 `created.job_ids` returns the created job IDs whatever the response shape.
 
+Listing a large playlist, channel or show can take minutes, longer than the default `timeout` of the client. Give that call more time with its own `timeout:` (seconds). Beyond about 2 minutes, a gateway can answer `5xx` while the batch is still created. After a timeout or a `5xx`, wait a few minutes and look for the batch before sending the URL again, otherwise the same videos are downloaded and billed twice:
+
+```ruby
+channel_url = "https://www.youtube.com/@CHANNEL"
+started_at = Time.now.to_i * 1000
+
+begin
+  batch_id = client.create_job(channel_url, timeout: 120).batch_id
+rescue TornadoAPI::ConnectionError, TornadoAPI::ServerError, TornadoAPI::InvalidResponseError
+  sleep 300
+  recent = client.jobs(limit: 100).select { |job| job.created_at >= started_at }.map(&:batch_id).compact.uniq
+  # A bulk batch_id is not a readable batch.
+  batch_id = recent.find do |id|
+    client.batch(id).show_url == channel_url
+  rescue TornadoAPI::NotFoundError
+    false
+  end
+  raise unless batch_id
+end
+```
+
 ### Bulk submission
 
 Up to 100 jobs in one request, with shared options:
 
 ```ruby
-result = client.create_bulk_jobs(
-  ["https://www.youtube.com/watch?v=VIDEO_ID_2",
-   { url: "https://www.youtube.com/watch?v=VIDEO_ID_3", filename: "second" }],
-  folder: "webinars", format: "mp4", max_resolution: "1080"
-)
+items = ["https://www.youtube.com/watch?v=VIDEO_ID_2",
+         { url: "https://www.youtube.com/watch?v=VIDEO_ID_3", filename: "second" }]
+options = { folder: "webinars", format: "mp4", max_resolution: "1080" }
+
+result = client.create_bulk_jobs(items, **options)
 result.job_ids.each { |id| puts client.job(id).status }
+```
+
+`result.rejected_jobs` lists the positions (from 0) of the items that could not be queued, `nil` when all were accepted. Send those items again:
+
+```ruby
+rejected = items.values_at(*result.rejected_jobs)
+result = client.create_bulk_jobs(rejected, **options) unless rejected.empty?
 ```
 
 The bulk `batch_id` is a reference only; follow each job with `job(id)` or `wait_for_job(id)`.
@@ -149,6 +179,8 @@ client.is_short("https://www.youtube.com/shorts/SHORT_ID")
 client.spotify_show_has_video("11VjrLJfoiNvgjjqov4RWh")
 client.usage
 ```
+
+With `status:`, `each_job` reads every page before yielding the first job, so the block can change the status of the jobs it receives (cancel every pending job, retry every failed one). A job that changes status while the pages are being read can be missed: after cancelling, list again to check. Without `status:`, pages are read as needed.
 
 Responses are objects with one reader per documented field (`job.status`, `usage.storage_usage_gb`...). Fields added to the API later stay readable with `job["field"]`, and `to_h` returns the JSON object.
 
@@ -188,7 +220,7 @@ end
 ## Retries and timeouts
 
 ```ruby
-require "logger"
+require "logger" # with Bundler on Ruby 4.0 or later, add gem "logger" to your Gemfile
 
 client = TornadoAPI::Client.new(
   api_key: ENV.fetch("TORNADO_API_KEY"),
@@ -205,8 +237,12 @@ client = TornadoAPI::Client.new(
 - `429` is retried on every call. The wait follows `Retry-After` (header, else the `retry_after` JSON field), otherwise an exponential backoff.
 - `5xx` responses and connections lost mid-request are retried for reads and for calls that are safe to repeat (status, list, cancel, file deletion, batch rename and start, metadata, usage).
 - `create_job`, `create_bulk_jobs` and `retry_job` are not retried after a `5xx` or a connection lost mid-request, because the job may already exist and the API documents no idempotency key. Set `retry_non_idempotent: true` to retry them anyway. A connection that could not be opened is always retried.
+- Once the API has confirmed a creation with a `2xx` status, it is never sent again: if the response is then lost, the error says that the job was created but its ID was lost. Look for it with `jobs`.
+- When the answer to `cancel_job` is lost and the next attempt gets a `400`, the job is read: if it is `Cancelled`, the call succeeds. In the same case `delete_job_file` raises the first failure, not the `400`.
 
-The logger receives the method, path, status and duration of each request, and each retry. Headers and bodies are never logged.
+The `https_proxy`, `http_proxy` and `no_proxy` environment variables are honored. A proxy is `http://[user:password@]host:port`, or the same without `http://`; percent-encode special characters of the credentials. Any other value is ignored with a warning, in the logger or on stderr.
+
+The logger receives the method, path, status and duration of each request, each retry and the warnings. Headers and bodies are never logged.
 
 ## Webhooks
 

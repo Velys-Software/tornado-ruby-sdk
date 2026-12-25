@@ -25,12 +25,14 @@ module TornadoAPI
 
   # A polling helper (`wait_for_job`, `wait_for_batch`) reached its deadline
   # before the resource reached a final state. The API resource keeps running.
+  # `cause` is the error of the last read, when it failed.
   class WaitTimeoutError < Error
     # @return [String] the job or batch ID that was polled
     attr_reader :resource_id
     # @return [Float] the deadline, in seconds
     attr_reader :timeout
-    # @return [TornadoAPI::Job, TornadoAPI::Batch, nil] the last state read
+    # @return [TornadoAPI::Job, TornadoAPI::Batch, nil] the last state read,
+    #   nil when no read succeeded
     attr_reader :last
 
     def initialize(message, resource_id:, timeout:, last:)

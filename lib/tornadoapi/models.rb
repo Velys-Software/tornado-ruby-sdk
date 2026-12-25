@@ -40,7 +40,7 @@ module TornadoAPI
   class Failure < Model
     attribute :kind
     attribute :message
-    # `precheck`, `native`, `destination` or `worker`.
+    # Stage that found the failure, for example `precheck`, `destination` or `worker`.
     attribute :detected_by
     attribute :allowed_countries
     attribute :blocked_countries
@@ -54,6 +54,19 @@ module TornadoAPI
     attribute :s3_key
     attribute :s3_url
     attribute :file_size
+  end
+
+  # Why the file of a `Completed` job does not start at the beginning of the
+  # video (`content_notice` field).
+  class ContentNotice < Model
+    attribute :code
+    attribute :message
+    # Estimated position in the video, in seconds, at which the file starts.
+    attribute :estimated_start_seconds
+    attribute :first_served_segment
+    # Set only when the source serves just the end of a live replay.
+    attribute :delivered_seconds
+    attribute :source_duration_seconds
   end
 
   # A download job, as returned by `GET /jobs/{id}` and in `GET /jobs`.
@@ -75,6 +88,7 @@ module TornadoAPI
     attribute :error_type
     attribute :failure_kind
     attribute :failure, Failure
+    attribute :content_notice, ContentNotice
     attribute :reencoding_notice
     attribute :title
     attribute :description
@@ -183,6 +197,11 @@ module TornadoAPI
       (jobs || []).each(&block)
       self
     end
+
+    # Enumerable#to_h hides Model#to_h; it still answers when a block is given.
+    def to_h(&block)
+      block ? super : Model.deep_dup(@data)
+    end
   end
 
   # One episode of a Spotify show batch, in the `POST /jobs` response.
@@ -211,6 +230,8 @@ module TornadoAPI
     attribute :video_jobs
     attribute :channel_id
     attribute :playlist_id
+    # Set when the plan does not include the re-encoding that was asked for.
+    attribute :reencoding_notice
 
     # @return [Boolean] whether the URL expanded into a batch
     def batch?
@@ -232,6 +253,10 @@ module TornadoAPI
     # Jobs accepted; can be lower than the number submitted.
     attribute :total_jobs
     attribute :job_ids
+    # Positions in the submitted jobs (from 0) of the items that could not be
+    # queued; submit them again. Nil when every item was accepted.
+    attribute :rejected_jobs
+    attribute :reencoding_notice
   end
 
   # Response of `DELETE /jobs/{id}`.
@@ -256,6 +281,7 @@ module TornadoAPI
     attribute :job_id
     attribute :original_job_id
     attribute :message
+    attribute :reencoding_notice
   end
 
   # Response of `DELETE /jobs/{id}/file`.

@@ -5,6 +5,7 @@ require "net/http"
 require "openssl"
 require "time"
 require "uri"
+require "zlib"
 
 module TornadoAPI
   # Client for the Tornado API.
@@ -72,20 +73,13 @@ module TornadoAPI
       webhook_url: :string
     }.freeze
 
-    # Failures raised before the request reached the server: safe to retry
-    # for every endpoint.
-    NOT_SENT_ERRORS = [
-      Net::OpenTimeout, SocketError, Errno::ECONNREFUSED,
-      Errno::EHOSTUNREACH, Errno::ENETUNREACH, Errno::EADDRNOTAVAIL
+    # Failures of the exchange itself. Net::ProtocolError is a proxy refusing
+    # the tunnel; the last three are unreadable responses.
+    NETWORK_ERRORS = [
+      SystemCallError, SocketError, IOError, Timeout::Error, OpenSSL::SSL::SSLError,
+      Net::ProtocolError, Net::HTTPBadResponse, Net::HTTPHeaderSyntaxError, Zlib::Error
     ].freeze
-
-    # Failures after which the server may have processed the request.
-    MAYBE_SENT_ERRORS = [
-      Net::ReadTimeout, Net::WriteTimeout, Timeout::Error, Errno::ETIMEDOUT,
-      Errno::ECONNRESET, Errno::ECONNABORTED, Errno::EPIPE, EOFError, IOError,
-      OpenSSL::SSL::SSLError, Net::HTTPBadResponse
-    ].freeze
-    private_constant :NOT_SENT_ERRORS, :MAYBE_SENT_ERRORS
+    private_constant :NETWORK_ERRORS
 
     REQUEST_CLASSES = {
       get: Net::HTTP::Get,
@@ -194,7 +188,9 @@ module TornadoAPI
     end
 
     # Iterates over every job by following `offset`, one page per request.
-    # Jobs created while iterating can shift the pages.
+    # Jobs created while iterating shift the pages: a job read twice is yielded
+    # once. To cancel the jobs of a status filter, collect them first (`to_a`):
+    # jobs leaving the filter would make the next pages skip others.
     #
     # @param status [String, Symbol, nil] same filter as {#jobs}
     # @param page_size [Integer]
@@ -207,12 +203,19 @@ module TornadoAPI
       raise ArgumentError, "page_size must be positive" unless page_size.positive?
 
       offset = 0
+      seen = {}
       loop do
         page = jobs(limit: page_size, offset: offset, status: status)
         items = page.jobs || []
-        items.each { |item| yield item }
+        items.each do |item|
+          next if item.id && seen.key?(item.id)
+
+          seen[item.id] = true
+          yield item
+        end
         offset += items.size
-        break if items.empty? || (page.total && offset >= page.total)
+        # `total` is 0 when the API could not count the jobs.
+        break if items.empty? || (page.total.to_i.positive? && offset >= page.total)
       end
       nil
     end
@@ -366,15 +369,11 @@ module TornadoAPI
 
       loop do
         started = monotonic_now
+        sent = false
         begin
-          response = perform(method, uri, body)
-        rescue *NOT_SENT_ERRORS => e
-          raise network_error(e, label) if attempt >= @max_retries
-
-          attempt = wait_before_retry(label, attempt, e.class.name)
-          next
-        rescue *MAYBE_SENT_ERRORS => e
-          raise network_error(e, label) if attempt >= @max_retries || !retry_unsafe
+          response = perform(method, uri, body) { sent = true }
+        rescue *NETWORK_ERRORS => e
+          raise network_error(e, label) if attempt >= @max_retries || (sent && !retry_unsafe)
 
           attempt = wait_before_retry(label, attempt, e.class.name)
           next
@@ -392,15 +391,32 @@ module TornadoAPI
       end
     end
 
+    # Yields once connected, just before the request is sent.
     def perform(method, uri, body)
-      http = Net::HTTP.new(uri.host, uri.port)
+      http = Net::HTTP.new(uri.hostname, uri.port, *https_proxy(uri))
       http.use_ssl = uri.scheme == "https"
       http.open_timeout = @open_timeout
       http.read_timeout = @timeout
       http.write_timeout = @timeout
       # Retries are handled here, with backoff and per-endpoint rules.
       http.max_retries = 0
-      http.start { |connection| connection.request(build_request(method, uri, body)) }
+      # A cut response would otherwise pass for a complete one (Ruby 3.1+).
+      http.ignore_eof = false if http.respond_to?(:ignore_eof=)
+      http.start do |connection|
+        yield
+        connection.request(build_request(method, uri, body))
+      end
+    end
+
+    # Net::HTTP only reads `http_proxy`, even for an https URL.
+    def https_proxy(uri)
+      proxy = uri.find_proxy if uri.scheme == "https"
+      return unless proxy&.scheme == "http"
+
+      credentials = [proxy.user, proxy.password].map { |part| part && URI.decode_www_form_component(part) }
+      [proxy.hostname, proxy.port, *credentials]
+    rescue URI::InvalidURIError
+      nil
     end
 
     def build_request(method, uri, body)
@@ -436,7 +452,7 @@ module TornadoAPI
 
     def parse_success(response, status)
       text = response_text(response)
-      return {} if text.strip.empty?
+      return {} if status == 204
 
       parsed = parse_json(text)
       return parsed if parsed.is_a?(Hash)

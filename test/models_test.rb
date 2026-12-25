@@ -78,4 +78,13 @@ class ModelsTest < Minitest::Test
     assert_equal 2, page.count
     assert_empty TornadoAPI::JobPage.new({}).to_a
   end
+  def test_job_page_to_h_and_equality
+    data = { "jobs" => [{ "id" => "1" }], "total" => 1 }
+    page = TornadoAPI::JobPage.new(data)
+
+    assert_equal data, page.to_h
+    assert_equal page, TornadoAPI::JobPage.new(data)
+    refute_equal page, TornadoAPI::JobPage.new("jobs" => [], "total" => 1)
+    assert_equal({ "1" => page.first }, page.to_h { |job| [job.id, job] })
+  end
 end

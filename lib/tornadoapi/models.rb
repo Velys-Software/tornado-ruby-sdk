@@ -40,7 +40,7 @@ module TornadoAPI
   class Failure < Model
     attribute :kind
     attribute :message
-    # `precheck`, `native`, `destination` or `worker`.
+    # Stage that found the failure, for example `precheck`, `destination` or `worker`.
     attribute :detected_by
     attribute :allowed_countries
     attribute :blocked_countries
@@ -182,6 +182,11 @@ module TornadoAPI
 
       (jobs || []).each(&block)
       self
+    end
+
+    # Enumerable#to_h hides Model#to_h; it still answers when a block is given.
+    def to_h(&block)
+      block ? super : Model.deep_dup(@data)
     end
   end
 

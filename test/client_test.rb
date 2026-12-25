@@ -205,6 +205,33 @@ class ClientTest < TornadoTest
     assert_equal 2, @server.requests.size
   end
 
+  def test_each_job_continues_when_the_total_is_unavailable
+    @server.enqueue(200, { "jobs" => [{ "id" => "1" }, { "id" => "2" }], "total" => 0, "limit" => 2, "offset" => 0 })
+    @server.enqueue(200, { "jobs" => [{ "id" => "3" }], "total" => 3, "limit" => 2, "offset" => 2 })
+
+    assert_equal %w[1 2 3], client.each_job(page_size: 2).map(&:id)
+  end
+
+  def test_each_job_yields_a_job_once_when_new_jobs_shift_the_pages
+    jobs = %w[4 3 2 1].map { |id| { "id" => id, "status" => "Failed" } }
+    @server.handle do |request|
+      if request.method == "POST"
+        jobs.unshift({ "id" => "new-#{jobs.size}", "status" => "Pending" })
+        next [201, { "job_id" => jobs.first["id"] }]
+      end
+      offset = request.params["offset"].to_i
+      next [400, { "error" => "endless listing" }] if offset > 20
+
+      [200, { "jobs" => jobs[offset, 2] || [], "total" => jobs.size, "limit" => 2, "offset" => offset }]
+    end
+    c = client
+
+    c.each_job(page_size: 2) { |job| c.retry_job(job.id) if job.failed? }
+
+    retried = @server.requests.select { |r| r.method == "POST" }.map(&:path)
+    assert_equal %w[/jobs/4/retry /jobs/3/retry /jobs/2/retry /jobs/1/retry], retried
+  end
+
   def test_cancel_job
     @server.enqueue(200, { "message" => "Cancellation requested", "job_id" => JOB_ID, "status" => "cancelling" })
 
@@ -475,5 +502,12 @@ class ClientTest < TornadoTest
     TornadoAPI::Client.new(api_key: API_KEY, base_url: "#{@server.url}/").usage
 
     assert_equal "/usage", @server.last_request.path
+  end
+  def test_ipv6_base_url_is_dialed_without_brackets
+    c = RecordingClient.new(api_key: API_KEY, base_url: "http://[::1]:1", max_retries: 0)
+
+    error = assert_raises(TornadoAPI::ConnectionError) { c.usage }
+
+    assert_includes error.message, "TCP connection to ::1:1 "
   end
 end

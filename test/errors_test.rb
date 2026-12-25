@@ -233,6 +233,98 @@ class ErrorsTest < TornadoTest
     assert_empty c.sleeps
   end
 
+  def test_connection_failure_after_the_request_was_sent_is_not_retried_on_job_creation
+    @server.handle { |_request| [201, { "job_id" => JOB_ID }] }
+    c = client
+    c.define_singleton_method(:perform) do |*args, &block|
+      super(*args, &block)
+      raise Errno::EHOSTUNREACH
+    end
+
+    assert_raises(TornadoAPI::ConnectionError) { c.create_job("https://youtu.be/x") }
+    assert_equal 1, @server.requests.size
+  end
+
+  def test_connection_lost_during_the_tls_handshake_is_retried_on_job_creation
+    with_raw_server("") do |port, _received|
+      c = RecordingClient.new(api_key: API_KEY, base_url: "https://127.0.0.1:#{port}", max_retries: 2)
+
+      assert_raises(TornadoAPI::ConnectionError) { c.create_job("https://youtu.be/x") }
+      assert_equal 2, c.sleeps.size
+    end
+  end
+
+  def test_unreadable_responses_raise_connection_errors
+    ["Content-Encoding: gzip\r\nContent-Length: 4\r\n\r\nabcd", "Content-Length: abc\r\n\r\n{}"].each do |rest|
+      with_raw_server("HTTP/1.1 200 OK\r\n#{rest}") do |port, received|
+        c = RecordingClient.new(api_key: API_KEY, base_url: "http://127.0.0.1:#{port}", max_retries: 1)
+
+        assert_raises(TornadoAPI::ConnectionError) { c.usage }
+        assert_equal 2, received.size
+      end
+    end
+  end
+
+  def test_truncated_response_is_a_lost_connection
+    skip "net-http cannot report it before Ruby 3.1" unless Net::HTTP.method_defined?(:ignore_eof=)
+    ["", '{"job_id":'].each do |part|
+      with_raw_server("HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n#{part}") do |port, received|
+        c = RecordingClient.new(api_key: API_KEY, base_url: "http://127.0.0.1:#{port}", max_retries: 1)
+
+        assert_raises(TornadoAPI::ConnectionError) { c.create_job("https://youtu.be/x") }
+        assert_equal 1, received.size
+        assert_raises(TornadoAPI::ConnectionError) { c.usage }
+        assert_equal 3, received.size
+      end
+    end
+  end
+
+  def test_empty_success_body_raises_invalid_response
+    @server.enqueue(201, nil)
+
+    error = assert_raises(TornadoAPI::InvalidResponseError) { client.create_job("https://youtu.be/x") }
+
+    assert_equal 201, error.status
+  end
+
+  def test_https_requests_use_the_https_proxy_and_report_its_refusal
+    with_raw_server("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n") do |port, received|
+      with_env("https_proxy" => "http://user:p%40ss@127.0.0.1:#{port}") do
+        c = RecordingClient.new(api_key: API_KEY, base_url: "https://api.example.test", max_retries: 0)
+
+        error = assert_raises(TornadoAPI::ConnectionError) { c.usage }
+
+        assert_match(/407/, error.message)
+        assert_match(/\ACONNECT api\.example\.test:443 /, received.first)
+        assert_includes received.first, ["user:p@ss"].pack("m0")
+        refute_includes error.message, "p%40ss"
+      end
+    end
+  end
+
+  def test_http_proxy_refusal_is_a_connection_error
+    with_raw_server("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n") do |port, received|
+      with_env("http_proxy" => "http://127.0.0.1:#{port}") do
+        c = RecordingClient.new(api_key: API_KEY, base_url: "https://api.example.test", max_retries: 1)
+
+        assert_raises(TornadoAPI::ConnectionError) { c.create_job("https://youtu.be/x") }
+        assert_equal 2, received.size
+      end
+    end
+  end
+
+  def test_unusable_https_proxy_values_are_ignored
+    %w[127.0.0.1:1 socks5://127.0.0.1:1].each do |value|
+      with_env("https_proxy" => value) do
+        c = RecordingClient.new(api_key: API_KEY, base_url: "https://127.0.0.2:1", max_retries: 0)
+
+        error = assert_raises(TornadoAPI::ConnectionError) { c.usage }
+
+        assert_includes error.message, "127.0.0.2"
+      end
+    end
+  end
+
   def test_non_json_success_body_raises_invalid_response
     @server.enqueue(200, "<html>maintenance</html>", headers: { "Content-Type" => "text/html" })
 
@@ -268,5 +360,34 @@ class ErrorsTest < TornadoTest
     assert_includes blob.inspect, "acct"
     assert_equal "{\"private_key\":\"PK\"}", storage.to_h["service_account_json"]
     assert_raises(ArgumentError) { TornadoAPI::Storage.blob(account_name: "a", container: "c") }
+  end
+  private
+
+  # Sends `response` verbatim to each connection, then closes it.
+  def with_raw_server(response)
+    server = TCPServer.new("127.0.0.1", 0)
+    received = []
+    acceptor = Thread.new do
+      loop do
+        socket = server.accept
+        received << socket.readpartial(65_536)
+        socket.write(response)
+        socket.close
+      end
+    end
+    yield server.addr[1], received
+  ensure
+    acceptor&.kill
+    server&.close
+  end
+
+  def with_env(values)
+    names = %w[http_proxy https_proxy no_proxy].flat_map { |name| [name, name.upcase] }
+    previous = names.to_h { |name| [name, ENV.fetch(name, nil)] }
+    names.each { |name| ENV.delete(name) }
+    values.each { |name, value| ENV[name] = value }
+    yield
+  ensure
+    previous&.each { |name, value| ENV[name] = value }
   end
 end

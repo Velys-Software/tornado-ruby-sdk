@@ -132,7 +132,7 @@ result = client.create_bulk_jobs(
 result.job_ids.each { |id| puts client.job(id).status }
 ```
 
-The bulk `batch_id` is a reference only; follow each job with `job(id)` or `wait_for_job(id)`.
+`result.rejected_jobs` lists the positions (from 0) of the items that could not be queued, `nil` when all were accepted. The bulk `batch_id` is a reference only; follow each job with `job(id)` or `wait_for_job(id)`.
 
 ## Other calls
 
@@ -205,6 +205,8 @@ client = TornadoAPI::Client.new(
 - `429` is retried on every call. The wait follows `Retry-After` (header, else the `retry_after` JSON field), otherwise an exponential backoff.
 - `5xx` responses and connections lost mid-request are retried for reads and for calls that are safe to repeat (status, list, cancel, file deletion, batch rename and start, metadata, usage).
 - `create_job`, `create_bulk_jobs` and `retry_job` are not retried after a `5xx` or a connection lost mid-request, because the job may already exist and the API documents no idempotency key. Set `retry_non_idempotent: true` to retry them anyway. A connection that could not be opened is always retried.
+
+The `https_proxy`, `http_proxy` and `no_proxy` environment variables are honored.
 
 The logger receives the method, path, status and duration of each request, and each retry. Headers and bodies are never logged.
 

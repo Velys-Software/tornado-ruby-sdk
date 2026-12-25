@@ -4,6 +4,7 @@ require "json"
 require "net/http"
 require "openssl"
 require "time"
+require "timeout"
 require "uri"
 require "zlib"
 
@@ -80,6 +81,10 @@ module TornadoAPI
       Net::ProtocolError, Net::HTTPBadResponse, Net::HTTPHeaderSyntaxError, Zlib::Error
     ].freeze
     private_constant :NETWORK_ERRORS
+
+    # Seconds left to a read started just before the end of a wait.
+    SHORTEST_LAST_READ = 0.5
+    private_constant :SHORTEST_LAST_READ
 
     REQUEST_CLASSES = {
       get: Net::HTTP::Get,
@@ -270,7 +275,9 @@ module TornadoAPI
     # @return [Job]
     # @raise [WaitTimeoutError] the job is still running at the deadline
     def wait_for_job(id, timeout: 600, interval: 3, &block)
-      poll_until(id, timeout, interval, "Job", block) { job(id) }
+      poll_until(id, timeout, interval, "Job", block) do |deadline|
+        Job.new(request(:get, "/jobs/#{path_segment(id)}", deadline: deadline))
+      end
     end
 
     # ------------------------------------------------------------------
@@ -328,7 +335,9 @@ module TornadoAPI
     # @return [Batch]
     # @raise [WaitTimeoutError]
     def wait_for_batch(id, timeout: 3600, interval: 10, &block)
-      poll_until(id, timeout, interval, "Batch", block) { batch(id) }
+      poll_until(id, timeout, interval, "Batch", block) do |deadline|
+        Batch.new(request(:get, "/batch/#{path_segment(id)}", deadline: deadline))
+      end
     end
 
     # ------------------------------------------------------------------
@@ -399,11 +408,13 @@ module TornadoAPI
     # @param replay_safe [Boolean] false for the calls that create jobs, where
     #   sending the request twice is harmful; governs retries after 5xx and
     #   mid-request failures.
+    # @param deadline [Float, nil] {#monotonic_now} after which nothing is
+    #   retried; also limits each attempt
     # @yieldparam refusal [BadRequestError] 400 received although an earlier
     #   attempt may have reached the API and done the work
     # @yieldparam first_failure [Error] failure of that earlier attempt
     # @yieldreturn [Hash] the answer to use instead of raising the 400
-    def request(method, path, query: nil, body: nil, replay_safe: true, timeout: @timeout)
+    def request(method, path, query: nil, body: nil, replay_safe: true, timeout: @timeout, deadline: nil)
       uri = build_uri(path, query)
       label = "#{method.to_s.upcase} #{uri.path}"
       retry_unsafe = replay_safe || @retry_non_idempotent
@@ -414,16 +425,19 @@ module TornadoAPI
         started = monotonic_now
         sent = created = false
         begin
-          response = perform(method, uri, body, timeout) do |head|
-            sent = true
-            created = !replay_safe && head.is_a?(Net::HTTPSuccess)
+          # `timeout` bounds each read: only Timeout bounds the whole attempt.
+          response = Timeout.timeout(attempt_limit(deadline)) do
+            perform(method, uri, body, timeout) do |head|
+              sent = true
+              created = !replay_safe && head.is_a?(Net::HTTPSuccess)
+            end
           end
         rescue *NETWORK_ERRORS => e
           failure = network_error(e, label, created)
           raise failure if created || attempt >= @max_retries || (sent && !retry_unsafe)
 
           first_failure ||= failure if sent
-          attempt = wait_before_retry(label, attempt, e.class.name)
+          attempt = wait_before_retry(label, attempt, e.class.name, deadline: deadline) || raise(failure)
           next
         end
 
@@ -438,7 +452,7 @@ module TornadoAPI
         raise error if delay.nil?
 
         first_failure ||= error if status >= 500
-        attempt = wait_before_retry(label, attempt, "HTTP #{status}", delay)
+        attempt = wait_before_retry(label, attempt, "HTTP #{status}", delay, deadline: deadline) || raise(error)
       end
     end
 
@@ -612,7 +626,19 @@ module TornadoAPI
       base * (0.5 + (Random.rand * 0.5))
     end
 
-    def wait_before_retry(label, attempt, reason, delay = backoff_delay(attempt))
+    def attempt_limit(deadline)
+      # Timeout fails on enormous values: about 30 years at most.
+      (deadline - monotonic_now).clamp(SHORTEST_LAST_READ, 1_000_000_000) if deadline
+    end
+
+    # @return [Integer, nil] the next attempt, or nil when the deadline comes first
+    def wait_before_retry(label, attempt, reason, delay = backoff_delay(attempt), deadline: nil)
+      remaining = deadline - monotonic_now if deadline
+      if remaining && remaining <= delay
+        sleep_for(remaining) if remaining.positive?
+        return nil
+      end
+
       log(:warn) do
         format("%<label>s failed (%<reason>s), retry %<n>d/%<max>d in %<delay>.2f s",
                label: label, reason: reason, n: attempt + 1, max: @max_retries, delay: delay)
@@ -644,20 +670,28 @@ module TornadoAPI
       timeout = positive_number(timeout, "timeout")
       interval = positive_number(interval, "interval")
       deadline = monotonic_now + timeout
+      resource = nil
       loop do
-        resource = yield
+        begin
+          resource = yield deadline
+        rescue ConnectionError, RateLimitError, ServerError
+          raise if monotonic_now < deadline
+
+          raise wait_timeout_error(id, timeout, kind, resource)
+        end
         block&.call(resource)
         return resource if resource.final?
 
         remaining = deadline - monotonic_now
-        if remaining <= 0
-          raise WaitTimeoutError.new(
-            "#{kind} #{id} is still #{resource.status.inspect} after #{timeout} s",
-            resource_id: id, timeout: timeout, last: resource
-          )
-        end
+        raise wait_timeout_error(id, timeout, kind, resource) if remaining <= 0
+
         sleep_for([interval, remaining].min)
       end
+    end
+
+    def wait_timeout_error(id, timeout, kind, last)
+      state = last ? "is still #{last.status.inspect}" : "could not be read"
+      WaitTimeoutError.new("#{kind} #{id} #{state} after #{timeout} s", resource_id: id, timeout: timeout, last: last)
     end
 
     def sleep_for(seconds)

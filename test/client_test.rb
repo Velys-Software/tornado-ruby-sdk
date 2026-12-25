@@ -490,6 +490,61 @@ class ClientTest < TornadoTest
     assert_match(/still "Processing" after 10 s/, error.message)
   end
 
+  def test_waits_end_at_their_limit_when_the_api_is_silent
+    # The system accepts the connection, and nobody reads it.
+    silent = TCPServer.new("127.0.0.1", 0)
+    c = TornadoAPI::Client.new(api_key: API_KEY, base_url: "http://127.0.0.1:#{silent.addr[1]}", timeout: 5)
+
+    [-> { c.wait_for_job(JOB_ID, timeout: 0.3) }, -> { c.wait_for_batch("b1", timeout: 0.3) }].each do |wait|
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      error = assert_raises(TornadoAPI::WaitTimeoutError, &wait)
+      assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 2
+      assert_kind_of TornadoAPI::RequestTimeoutError, error.cause
+      assert_nil error.last
+    end
+  ensure
+    silent&.close
+  end
+
+  def test_waits_cut_an_answer_that_never_ends
+    slow = TCPServer.new("127.0.0.1", 0)
+    server = Thread.new do
+      socket = slow.accept
+      socket.write("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
+      loop { socket.write(" ") && sleep(0.05) }
+    rescue SystemCallError, IOError
+      nil
+    end
+    c = TornadoAPI::Client.new(api_key: API_KEY, base_url: "http://127.0.0.1:#{slow.addr[1]}", timeout: 5)
+
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    assert_raises(TornadoAPI::WaitTimeoutError) { c.wait_for_job(JOB_ID, timeout: 0.3) }
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 2
+  ensure
+    server&.kill
+    slow&.close
+  end
+
+  def test_waits_do_not_retry_after_their_limit
+    %i[wait_for_job wait_for_batch].each do |name|
+      @server.enqueue(503, { "error" => "unavailable" }, headers: { "Retry-After" => "4" })
+      c = client
+
+      error = assert_raises(TornadoAPI::WaitTimeoutError) { c.public_send(name, JOB_ID, timeout: 2) }
+
+      assert_kind_of TornadoAPI::ServerError, error.cause
+      assert_equal [2.0], c.sleeps
+    end
+    assert_equal 2, @server.requests.size
+  end
+
+  def test_an_error_before_the_limit_of_a_wait_is_raised
+    @server.enqueue(200, { "id" => JOB_ID, "status" => "Processing" })
+    2.times { @server.enqueue(502) }
+
+    assert_raises(TornadoAPI::ServerError) { client(max_retries: 1).wait_for_job(JOB_ID, timeout: 60) }
+  end
+
   def test_wait_for_job_validates_its_arguments
     assert_raises(ArgumentError) { client.wait_for_job(JOB_ID, timeout: 0) }
     assert_raises(ArgumentError) { client.wait_for_job(JOB_ID, interval: -1) }

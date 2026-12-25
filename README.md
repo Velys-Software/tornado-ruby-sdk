@@ -52,7 +52,7 @@ begin
   end
 rescue TornadoAPI::WaitTimeoutError => e
   # The job keeps running on the API side; poll it again later.
-  puts "Still #{e.last.status} after #{e.timeout} s"
+  puts "Still #{e.last&.status || "unknown"} after #{e.timeout} s"
   raise
 end
 
@@ -69,7 +69,7 @@ when TornadoAPI::JobStatus::FAILED
 end
 ```
 
-Defaults: `timeout: 600` seconds, `interval: 3` seconds. `wait_for_batch(batch_id, timeout:, interval:)` does the same for the batches returned by `create_job`.
+Defaults: `timeout: 600` seconds, `interval: 3` seconds. `wait_for_batch(batch_id, timeout:, interval:)` does the same for the batches returned by `create_job`. `timeout` also cuts a read in progress and its retries, within half a second; the `cause` of `WaitTimeoutError` is then the error of the last read, and `last` is `nil` if no read succeeded.
 
 ## Creating jobs
 

@@ -1,6 +1,6 @@
 # Tornado Ruby SDK reference
 
-Describes version 0.1.0 of the SDK.
+Describes version 0.1.1 of the SDK.
 
 This page lists the main types and methods of the SDK. For a guided introduction, read the [README](README.md). For the meaning of every API field, read the [API documentation](https://docs.tornadoapi.io).
 
@@ -25,10 +25,10 @@ This page lists the main types and methods of the SDK. For a guided introduction
 In your `Gemfile`:
 
 ```ruby
-gem "tornadoapi", git: "https://github.com/Velys-Software/tornado-ruby-sdk", tag: "v0.1.0"
+gem "tornadoapi", git: "https://github.com/Velys-Software/tornado-ruby-sdk", tag: "v0.1.1"
 ```
 
-- Loaded with `require "tornadoapi"`, module `TornadoAPI`, version 0.1.0.
+- Loaded with `require "tornadoapi"`, module `TornadoAPI`, version 0.1.1.
 - Ruby 3.0 or later. Standard library only.
 
 ## Client and options
@@ -51,13 +51,13 @@ client = TornadoAPI::Client.new
 | `retry_non_idempotent` | `false` | Also retry creation calls after an ambiguous failure |
 | `logger` | `nil` | A `Logger`; receives one line per request and per retry |
 
-Each request opens a new connection.
+Each request opens a new connection. The `https_proxy`, `http_proxy` and `no_proxy` environment variables are honored. A proxy is `http://[user:password@]host:port`, or the same without `http://`; any other value is ignored with a warning.
 
 ## Methods
 
 | Method | Route | Returns |
 |---|---|---|
-| `create_job(url, **options)` | `POST /jobs` | `JobCreation` |
+| `create_job(url, timeout: nil, **options)` | `POST /jobs` | `JobCreation` |
 | `job(id)` | `GET /jobs/{id}` | `Job` |
 | `jobs(limit: nil, offset: nil, status: nil)` | `GET /jobs` | `JobPage` |
 | `each_job(status: nil, page_size: 100) { \|job\| }` | `GET /jobs`, page after page | `nil`, or an `Enumerator` without a block |
@@ -77,7 +77,7 @@ Each request opens a new connection.
 
 Results have one reader per documented field. `result["field"]` reads any field of the response, `key?` tests its presence, and `to_h` returns the hash. `JobPage` is `Enumerable`.
 
-`JobCreation#batch?` tells whether the URL created a batch. `job_ids` lists every job in both cases. Jobs created during `each_job` can shift the pages.
+`JobCreation#batch?` tells whether the URL created a batch. `job_ids` lists every job in both cases. Jobs created during `each_job` shift the pages, but a job read twice is yielded once. With `status:`, every page is read before the first job is yielded, so the block can cancel or retry the jobs it receives.
 
 The SDK does not manage account settings (saved destinations, notifications); use the dashboard.
 
@@ -136,6 +136,8 @@ The main readers of `Job` are:
 | `subtitle_url` | Delivery URL of the subtitles |
 | `thumbnail_url` | Delivery URL of the thumbnail |
 | `clip_files` | One entry per clip, in request order |
+| `content_notice` | Set on a full-video job whose file starts later than the video, because the first part of a live replay could not be retrieved |
+| `reencoding_notice` | Set when the file was delivered without the conversion asked for |
 | `file_size` | Size of the delivered file, in bytes |
 | `error` | Human-readable reason; the text can change |
 | `error_type` | `error` or `warning` |
@@ -171,13 +173,13 @@ The main readers of `Job` are:
 | `wait_for_job` | 600 seconds | 3 seconds |
 | `wait_for_batch` | 3600 seconds | 10 seconds |
 
-When the time is over, `WaitTimeoutError` is raised, with `resource_id`, `timeout` and `last`, the last state read.
+When the time is over, `WaitTimeoutError` is raised, with `resource_id`, `timeout` and `last`, the last state read, or `nil` if no read succeeded. The limit also cuts a read in progress and its retries, within half a second; `cause` is then the error of that read.
 
 ## Bulk requests and batches
 
 A bulk request and a batch are different things:
 
-- A **bulk request** submits 1 to 100 URLs that share the same options. Its `batch_id` groups the jobs, but it cannot be read with `GET /batch/{id}`: follow each returned job ID. The API can accept only part of the list: compare the returned total with the number of URLs you sent. `rejected_jobs` in the response then gives the refused positions, from 0. Read it with `bulk["rejected_jobs"]`.
+- A **bulk request** submits 1 to 100 URLs that share the same options. Its `batch_id` groups the jobs, but it cannot be read with `GET /batch/{id}`: follow each returned job ID. The API can accept only part of the list: compare the returned total with the number of URLs you sent. `rejected_jobs` then gives the positions, from 0, of the items to submit again. It is `nil` when every item was accepted.
 - A **batch** is created by the API when the URL of a job is a playlist, a channel or a Spotify show. It has its own status and counters. A video link that also names a playlist (`watch?v=…&list=PL…`) counts as a playlist: every video is downloaded, and each one is billed.
 
 | Batch status | Meaning |
@@ -198,7 +200,7 @@ All classes are in the `TornadoAPI` module and derive from `TornadoAPI::Error`.
 | Class | Raised for |
 |---|---|
 | `APIError` | HTTP error, base of the HTTP classes |
-| `ClientError` | 4xx, base of the classes below |
+| `ClientError` | 4xx, base of the eight classes below, down to `RateLimitError` |
 | `BadRequestError` | 400 |
 | `AuthenticationError` | 401 |
 | `PermissionDeniedError` | 403 |
@@ -208,7 +210,7 @@ All classes are in the `TornadoAPI` module and derive from `TornadoAPI::Error`.
 | `UnprocessableEntityError` | 422 |
 | `RateLimitError` | 429 |
 | `ServerError` | 5xx |
-| `ConnectionError` | No HTTP response |
+| `ConnectionError` | No complete HTTP response |
 | `RequestTimeoutError` | Timeout; derives from `ConnectionError` |
 | `InvalidResponseError` | A success response is not a JSON object |
 | `WaitTimeoutError` | A wait reached its limit |
@@ -229,11 +231,17 @@ Branch on the status and on the failure kind, not on the text of the error.
 
 The option is `retry_non_idempotent`. Turning it on can create a job twice.
 
+Once a success status has arrived for a creation, nothing is sent again, even with the option on and even if the rest of the answer is cut. The error says that the ID was lost: find the job with `jobs`.
+
+When the answer to `cancel_job` or `delete_job_file` is lost, the next attempt can get a 400 because the first one worked. `cancel_job` then reads the job once and succeeds if it is `Cancelled`. `delete_job_file` raises the first failure, not the misleading 400.
+
 The wait doubles at each attempt, with random jitter between 50% and 100%. When the API gives a delay (`Retry-After` in seconds or as a date, or `retry_after` in the body), the client uses it. A delay above `max_retry_delay` is not waited: the error is raised at once.
 
 Redirects are not followed.
 
-**Before you submit again after an error:** an error without a response does not prove that nothing was created. The API can keep creating jobs, for example for a long channel, after the client gave up. Look at `jobs` first, because a second submission is downloaded and billed too.
+**Before you submit again after an error:** an error without a response does not prove that nothing was created. The API can keep creating jobs, for example for a long channel, after the client gave up. Look at `jobs` first, because a second submission is downloaded and billed too. The jobs of a batch carry its batch ID.
+
+**Large playlists, channels and shows** can take minutes to list, and the API answers only once the list is complete. Pass a longer limit to that call: `create_job(url, timeout: 120)`. Beyond about 2 minutes, a gateway can answer 5xx while the batch is still being created.
 
 The end of a wait does not stop the job: it continues on the server. [Cancelling a job](https://docs.tornadoapi.io/api-reference/jobs/cancel) while it downloads is billed for the data already downloaded.
 
@@ -283,7 +291,7 @@ unless created.batch?
     job = client.wait_for_job(created.job_id, timeout: 900) { |state| puts state.step }
     puts job.completed? ? job.s3_url : "#{job.status}: #{job.error}"
   rescue TornadoAPI::WaitTimeoutError => e
-    puts "still #{e.last.status}"
+    puts "still #{e.last&.status}"
   end
 end
 ```
@@ -291,12 +299,10 @@ end
 Submit several URLs:
 
 ```ruby
-bulk = client.create_bulk_jobs(
-  ["https://www.youtube.com/watch?v=VIDEO_ID", { url: "https://www.youtube.com/watch?v=VIDEO_ID_2", filename: "second" }],
-  folder: "my-folder"
-)
+items = ["https://www.youtube.com/watch?v=VIDEO_ID", { url: "https://www.youtube.com/watch?v=VIDEO_ID_2", filename: "second" }]
+bulk = client.create_bulk_jobs(items, folder: "my-folder")
 puts bulk.job_ids
-puts "refused: #{bulk["rejected_jobs"]}" if bulk["rejected_jobs"]
+again = items.values_at(*bulk.rejected_jobs) # submit these again
 ```
 
 Read every failed job:
@@ -328,7 +334,7 @@ bundle install
 bundle exec rake test
 ```
 
-Tests use `minitest` and a local HTTP server; they never call the real API.
+Tests use `minitest` and a local HTTP server; they never call the real API. GitHub Actions runs them on Ruby 3.0 to 4.0.
 
 | File | Content |
 |---|---|
@@ -341,4 +347,4 @@ Tests use `minitest` and a local HTTP server; they never call the real API.
 
 ## Publishing
 
-The current distribution is the Git tag `v0.1.0`. Change `lib/tornadoapi/version.rb`, run the tests, then create the tag. `tornadoapi.gemspec` allows building a gem. The repository contains no release automation.
+The SDK is distributed by Git tags, such as `v0.1.1`. Change `lib/tornadoapi/version.rb`, run the tests, then create the tag. `tornadoapi.gemspec` allows building a gem. The repository contains no release automation.

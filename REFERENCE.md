@@ -136,7 +136,7 @@ The main readers of `Job` are:
 | `subtitle_url` | Delivery URL of the subtitles |
 | `thumbnail_url` | Delivery URL of the thumbnail |
 | `clip_files` | One entry per clip, in request order |
-| `content_notice` | Set when the file does not start at the beginning of the video |
+| `content_notice` | Set on a full-video job whose file starts later than the video, because the first part of a live replay could not be retrieved |
 | `reencoding_notice` | Set when the file was delivered without the conversion asked for |
 | `file_size` | Size of the delivered file, in bytes |
 | `error` | Human-readable reason; the text can change |
@@ -200,7 +200,7 @@ All classes are in the `TornadoAPI` module and derive from `TornadoAPI::Error`.
 | Class | Raised for |
 |---|---|
 | `APIError` | HTTP error, base of the HTTP classes |
-| `ClientError` | 4xx, base of the classes below |
+| `ClientError` | 4xx, base of the eight classes below, down to `RateLimitError` |
 | `BadRequestError` | 400 |
 | `AuthenticationError` | 401 |
 | `PermissionDeniedError` | 403 |
@@ -231,7 +231,7 @@ Branch on the status and on the failure kind, not on the text of the error.
 
 The option is `retry_non_idempotent`. Turning it on can create a job twice.
 
-When the API accepted a creation but the answer was cut or could not be read, nothing is sent again, even with the option on. The error says that the ID was lost: find the job with `jobs`.
+Once a success status has arrived for a creation, nothing is sent again, even with the option on and even if the rest of the answer is cut. The error says that the ID was lost: find the job with `jobs`.
 
 When the answer to `cancel_job` or `delete_job_file` is lost, the next attempt can get a 400 because the first one worked. `cancel_job` then reads the job once and succeeds if it is `Cancelled`. `delete_job_file` raises the first failure, not the misleading 400.
 

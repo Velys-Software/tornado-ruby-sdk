@@ -23,6 +23,20 @@ class ModelsTest < Minitest::Test
     end
   end
 
+  def test_content_notice_is_typed_on_jobs_and_webhooks
+    notice = { "code" => "beginning_unavailable", "message" => "The file starts later.",
+               "estimated_start_seconds" => 33_037.998, "first_served_segment" => 16_519,
+               "delivered_seconds" => 9862.002, "source_duration_seconds" => 42_900 }
+    job = TornadoAPI::Job.new("status" => "Completed", "content_notice" => notice)
+    event = TornadoAPI::Webhook.parse_event("type" => "job_completed", "content_notice" => notice)
+
+    [job, event].each do |model|
+      assert_instance_of TornadoAPI::ContentNotice, model.content_notice
+      notice.each { |field, value| assert_equal value, model.content_notice.public_send(field) }
+    end
+    assert_nil TornadoAPI::Job.new("status" => "Completed").content_notice
+  end
+
   def test_unknown_future_status_is_not_final
     refute_predicate TornadoAPI::Job.new("id" => "j", "status" => "Archived"), :final?
   end
@@ -77,5 +91,14 @@ class ModelsTest < Minitest::Test
     assert_equal %w[1 2], page.map(&:id)
     assert_equal 2, page.count
     assert_empty TornadoAPI::JobPage.new({}).to_a
+  end
+  def test_job_page_to_h_and_equality
+    data = { "jobs" => [{ "id" => "1" }], "total" => 1 }
+    page = TornadoAPI::JobPage.new(data)
+
+    assert_equal data, page.to_h
+    assert_equal page, TornadoAPI::JobPage.new(data)
+    refute_equal page, TornadoAPI::JobPage.new("jobs" => [], "total" => 1)
+    assert_equal({ "1" => page.first }, page.to_h { |job| [job.id, job] })
   end
 end

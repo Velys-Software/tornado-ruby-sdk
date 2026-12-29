@@ -29,6 +29,7 @@ module TornadoAPI
     attribute :thumbnail_key
     attribute :thumbnail_url
     attribute :clip_files, ClipFile, list: true
+    attribute :content_notice, ContentNotice
     attribute :reencoding_notice
     attribute :error
     attribute :failure_kind
